@@ -1,4 +1,4 @@
-﻿// Licensed to the .NET Foundation under one or more agreements.
+// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 // See the LICENSE file in the project root for more information.
 
@@ -25,8 +25,8 @@ internal sealed partial class DefaultLayout : LayoutEngine
     {
         var children = container.Children;
 
-        for (var i = children.Count () - 1; i >= 0; i--) {
-            var element = children.ElementAt (i);
+        for (var i = children.Count - 1; i >= 0; i--) {
+            var element = children[i];
 
             if (CommonProperties.xGetAutoSizedAndAnchored (element)) {
                 var bounds = GetCachedBounds (element);
@@ -44,11 +44,8 @@ internal sealed partial class DefaultLayout : LayoutEngine
                 var newBounds = bounds;
 
                 if (CommonProperties.GetAutoSizeMode (element) == AutoSizeMode.GrowAndShrink) {
-                    // this is the case for simple things like radio button, checkbox, etc.
                     newBounds = GetGrowthBounds (element, prefSize);
                 } else {
-                    // we had whacked this check, but it turns out it causes undesirable
-                    // behavior in things like panel. a panel with no elements sizes to 0,0.
                     if (bounds.Width < prefSize.Width || bounds.Height < prefSize.Height) {
                         var newSize = LayoutUtils.UnionSizes (bounds.Size, prefSize);
                         newBounds = GetGrowthBounds (element, newSize);
@@ -252,13 +249,110 @@ internal sealed partial class DefaultLayout : LayoutEngine
         }
 
         var children = container.Children;
-        for (var i = children.Count () - 1; i >= 0; i--) {
-            var element = children.ElementAt (i);
+        for (var i = children.Count - 1; i >= 0; i--) {
+            var element = children[i];
             if (CommonProperties.GetNeedsAnchorLayout (element)) {
                 Debug.Assert (GetAnchorInfo (element) is not null, "AnchorInfo should be initialized before LayoutAnchorControls().");
                 SetCachedBounds (element, GetAnchorDestination (element, displayRectangle, /*measureOnly=*/false));
             }
         }
+    }
+
+    private static void ProcessDockedChildrenGrouped (
+        IList<Control> children,
+        Control? titleBar,
+        ref Rectangle remainingBounds,
+        ref Size preferredSize,
+        ref Control? mdiClient,
+        bool measureOnly)
+    {
+        // AI 友好分组排序：所有方向正序处理
+        // Top/Left/Bottom/Right → 正序（先 Controls.Add 的靠边缘）
+        // Fill → 最后填充剩余区域（按Controls.Add顺序）
+
+        var topList = new List<IArrangedElement> ();
+        var bottomStack = new List<IArrangedElement> ();
+        var leftList = new List<IArrangedElement> ();
+        var rightStack = new List<IArrangedElement> ();
+        var fillList = new List<IArrangedElement> ();
+
+        for (var i = 0; i < children.Count; i++)
+        {
+            var element = children[i];
+            if (ReferenceEquals (element, titleBar))
+                continue;
+            Debug.Assert (element.Bounds == GetCachedBounds (element), "Why do we have cachedBounds for a docked element?");
+            if (!CommonProperties.GetNeedsDockLayout (element))
+                continue;
+
+            switch (GetDock (element))
+            {
+                case DockStyle.Top:
+                    topList.Add (element);
+                    break;
+                case DockStyle.Bottom:
+                    bottomStack.Add (element);
+                    break;
+                case DockStyle.Left:
+                    leftList.Add (element);
+                    break;
+                case DockStyle.Right:
+                    rightStack.Add (element);
+                    break;
+                case DockStyle.Fill:
+                    fillList.Add (element);
+                    break;
+            }
+        }
+
+        // 1. Top: 正序 → 先添加的在最上方
+        foreach (var element in topList)
+        {
+            var elementSize = GetVerticalDockedSize (element, remainingBounds.Size, measureOnly);
+            var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
+            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+            remainingBounds.Y += element.Bounds.Height;
+            remainingBounds.Height -= element.Bounds.Height;
+        }
+
+        // 2. Bottom: 正序 → 先添加的在最下方（靠近边缘）
+        foreach (var element in bottomStack)
+        {
+            var elementSize = GetVerticalDockedSize (element, remainingBounds.Size, measureOnly);
+            var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Bottom - elementSize.Height, elementSize.Width, elementSize.Height);
+            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+            remainingBounds.Height -= element.Bounds.Height;
+        }
+
+        // Left: 正序 → 先添加的在最左边
+        foreach (var element in leftList)
+        {
+            var elementSize = GetHorizontalDockedSize (element, remainingBounds.Size, measureOnly);
+            var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
+            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+            remainingBounds.X += element.Bounds.Width;
+            remainingBounds.Width -= element.Bounds.Width;
+        }
+
+        // 4. Right: 正序 → 先添加的在最右边（靠近边缘）
+        foreach (var element in rightStack)
+        {
+            var elementSize = GetHorizontalDockedSize (element, remainingBounds.Size, measureOnly);
+            var newElementBounds = new Rectangle (remainingBounds.Right - elementSize.Width, remainingBounds.Y, elementSize.Width, elementSize.Height);
+            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+            remainingBounds.Width -= element.Bounds.Width;
+        }
+
+        // 6. Fill: 最后填充剩余区域（按Controls.Add顺序）
+        foreach (var element in fillList)
+        {
+            var elementSize = remainingBounds.Size;
+            var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
+            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+        }
+
+        if (mdiClient is not null)
+            SetCachedBounds (mdiClient, remainingBounds);
     }
 
     private static Size LayoutDockedControls (IArrangedElement container, bool measureOnly)
@@ -268,92 +362,104 @@ internal sealed partial class DefaultLayout : LayoutEngine
 
         // If measuring, we start with an empty rectangle and add as needed.
         // If doing actual layout, we start with the container's rect and subtract as we layout.
+        // ControlAdapter.DisplayRectangle 已经排除了 TitleBar 高度，
+        // 所以 remainingBounds 直接就是 TitleBar 下方的可用区域
         var remainingBounds = measureOnly ? Rectangle.Empty : container.DisplayRectangle;
         var preferredSize = Size.Empty;
 
-        IArrangedElement? mdiClient = null;
+        Control? mdiClient = null;
+
+        // 通过 ControlAdapter 获取关联的 Form 属性
+        // Modern.Forms 架构：Form.Controls 实际上是 adapter.Controls，
+        // 布局引擎的 container 是 ControlAdapter 而非 Form
+        Form? ownerForm = null;
+        if (container is Form f0)
+            ownerForm = f0;
+        else if (container is ControlAdapter ca && ca.ParentForm is Form pf)
+            ownerForm = pf;
+
+        // TitleBar 的空间已由 ControlAdapter.DisplayRectangle 排除，
+        // 此处只需获取 TitleBar 引用以便在布局迭代中跳过它
+        Control? titleBar = null;
+        if (ownerForm is { TitleBar: { Visible: true } })
+        {
+            titleBar = ownerForm.TitleBar;
+            // TitleBar 定位在 DisplayRectangle 之上（Y=0 到 Y=TitleBar.Height）
+            // 宽度撑满容器，高度使用 TitleBar 自身高度
+            if (!measureOnly && container is Control containerCtrl)
+            {
+                titleBar.SetBounds (0, 0, containerCtrl.Width, titleBar.Height, BoundsSpecified.All);
+            }
+        }
 
         // Docking layout is order dependent. After much debate, we decided to use z-order as the
         // docking order. (Introducing a DockOrder property was a close second)
         var children = container.Children;
-        for (var i = children.Count () - 1; i >= 0; i--) {
-            var element = children.ElementAt (i);
-            Debug.Assert (element.Bounds == GetCachedBounds (element), "Why do we have cachedBounds for a docked element?");
-            if (CommonProperties.GetNeedsDockLayout (element)) {
-                // Some controls modify their bounds when you call SetBoundsCore. We
-                // therefore need to read the value of bounds back when adjusting our layout rectangle.
-                switch (GetDock (element)) {
-                    case DockStyle.Top: {
-                            var elementSize = GetVerticalDockedSize (element, remainingBounds.Size, measureOnly);
-                            var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
+        var useForwardOrder = ownerForm is { UseForwardDockOrder: true };
 
-                            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+        if (useForwardOrder)
+        {
+            // AI 友好：所有方向正序（先 Controls.Add 的靠边缘），Fill 最后填充
+            ProcessDockedChildrenGrouped (children, titleBar, ref remainingBounds, ref preferredSize, ref mdiClient, measureOnly);
+        }
+        else
+        {
+            // WinForms 传统：倒序 z-order 迭代
+            for (var i = children.Count - 1; i >= 0; i--)
+            {
+                var element = children[i];
 
-                            // What we are really doing here: top += element.Bounds.Height;
-                            remainingBounds.Y += element.Bounds.Height;
-                            remainingBounds.Height -= element.Bounds.Height;
+                if (ReferenceEquals (element, titleBar))
+                    continue;
+
+                Debug.Assert (element.Bounds == GetCachedBounds (element), "Why do we have cachedBounds for a docked element?");
+                if (CommonProperties.GetNeedsDockLayout (element)) {
+                    switch (GetDock (element)) {
+                        case DockStyle.Top: {
+                                var elementSize = GetVerticalDockedSize (element, remainingBounds.Size, measureOnly);
+                                var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
+                                TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+                                remainingBounds.Y += element.Bounds.Height;
+                                remainingBounds.Height -= element.Bounds.Height;
+                                break;
+                            }
+                        case DockStyle.Bottom: {
+                                var elementSize = GetVerticalDockedSize (element, remainingBounds.Size, measureOnly);
+                                var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Bottom - elementSize.Height, elementSize.Width, elementSize.Height);
+                                TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+                                remainingBounds.Height -= element.Bounds.Height;
+                                break;
+                            }
+                        case DockStyle.Left: {
+                                var elementSize = GetHorizontalDockedSize (element, remainingBounds.Size, measureOnly);
+                                var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
+                                TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+                                remainingBounds.X += element.Bounds.Width;
+                                remainingBounds.Width -= element.Bounds.Width;
+                                break;
+                            }
+                        case DockStyle.Right: {
+                                var elementSize = GetHorizontalDockedSize (element, remainingBounds.Size, measureOnly);
+                                var newElementBounds = new Rectangle (remainingBounds.Right - elementSize.Width, remainingBounds.Y, elementSize.Width, elementSize.Height);
+                                TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+                                remainingBounds.Width -= element.Bounds.Width;
+                                break;
+                            }
+                        case DockStyle.Fill: {
+                                var elementSize = remainingBounds.Size;
+                                var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
+                                TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
+                            }
                             break;
-                        }
-
-                    case DockStyle.Bottom: {
-                            var elementSize = GetVerticalDockedSize (element, remainingBounds.Size, measureOnly);
-                            var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Bottom - elementSize.Height, elementSize.Width, elementSize.Height);
-
-                            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
-
-                            // What we are really doing here: bottom -= element.Bounds.Height;
-                            remainingBounds.Height -= element.Bounds.Height;
-
+                        default:
+                            Debug.Fail ("Unsupported value for dock.");
                             break;
-                        }
-
-                    case DockStyle.Left: {
-                            var elementSize = GetHorizontalDockedSize (element, remainingBounds.Size, measureOnly);
-                            var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
-
-                            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
-
-                            // What we are really doing here: left += element.Bounds.Width;
-                            remainingBounds.X += element.Bounds.Width;
-                            remainingBounds.Width -= element.Bounds.Width;
-                            break;
-                        }
-
-                    case DockStyle.Right: {
-                            var elementSize = GetHorizontalDockedSize (element, remainingBounds.Size, measureOnly);
-                            var newElementBounds = new Rectangle (remainingBounds.Right - elementSize.Width, remainingBounds.Y, elementSize.Width, elementSize.Height);
-
-                            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
-
-                            // What we are really doing here: right -= element.Bounds.Width;
-                            remainingBounds.Width -= element.Bounds.Width;
-                            break;
-                        }
-
-                    case DockStyle.Fill:
-                        //if (element is MdiClient)
-                        //{
-                        //    Debug.Assert(mdiClient is null, "How did we end up with multiple MdiClients?");
-                        //    mdiClient = element;
-                        //}
-                        //else
-                        {
-                            var elementSize = remainingBounds.Size;
-                            var newElementBounds = new Rectangle (remainingBounds.X, remainingBounds.Y, elementSize.Width, elementSize.Height);
-
-                            TryCalculatePreferredSizeDockedControl (element, newElementBounds, measureOnly, ref preferredSize, ref remainingBounds);
-                        }
-
-                        break;
-                    default:
-                        Debug.Fail ("Unsupported value for dock.");
-                        break;
+                    }
                 }
-            }
 
-            // Treat the MDI client specially, since it's supposed to blend in with the parent form
-            if (mdiClient is not null) {
-                SetCachedBounds (mdiClient, remainingBounds);
+                if (mdiClient is not null) {
+                    SetCachedBounds (mdiClient, remainingBounds);
+                }
             }
         }
 
@@ -431,6 +537,11 @@ internal sealed partial class DefaultLayout : LayoutEngine
             desiredSize = element.GetPreferredSize (constraints);
         } else {
             desiredSize = element.Bounds.Size;
+            // 如果控件没有设置尺寸（0,0 或极小值），回退到 PreferredSize
+            // 避免 docked 控件因未显式设置 Size 而不可见
+            if (desiredSize.Width == 0 || desiredSize.Height == 0) {
+                desiredSize = element.GetPreferredSize (constraints);
+            }
         }
 
         //Debug.Assert((desiredSize.Width >= 0 && desiredSize.Height >= 0), "Error detected in xGetDockSize: Element size was negative.");
@@ -452,15 +563,15 @@ internal sealed partial class DefaultLayout : LayoutEngine
         preferredSize = new Size (-7103, -7105);
 
         // Short circuit for items with no children
-        if (!measureOnly && !children.Any ()) {
+        if (!measureOnly && children.Count == 0) {
             return CommonProperties.GetAutoSize (container);
         }
 
         var dock = false;
         var anchor = false;
         var autoSize = false;
-        for (var i = children.Count () - 1; i >= 0; i--) {
-            IArrangedElement element = children.ElementAt (i);
+        for (var i = children.Count - 1; i >= 0; i--) {
+            var element = children[i];
             if (CommonProperties.GetNeedsDockAndAnchorLayout (element)) {
                 if (!dock && CommonProperties.GetNeedsDockLayout (element)) {
                     dock = true;
@@ -791,9 +902,9 @@ internal sealed partial class DefaultLayout : LayoutEngine
         var prefSize = Size.Empty;
 
         var children = container.Children;
-        for (var i = children.Count () - 1; i >= 0; i--) {
-            IArrangedElement element = container.Children.ElementAt (i);
-            if (!CommonProperties.GetNeedsDockLayout (element) && element.ParticipatesInLayout) {
+        for (var i = children.Count - 1; i >= 0; i--) {
+            var element = children[i];
+            if (!CommonProperties.GetNeedsDockLayout (element) && ((IArrangedElement)element).ParticipatesInLayout) {
                 var anchor = GetAnchor (element);
                 var margin = CommonProperties.GetMargin (element);
                 var elementSpace = LayoutUtils.InflateRect (GetCachedBounds (element), margin);
