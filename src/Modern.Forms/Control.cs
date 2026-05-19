@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Drawing;
 using System.Globalization;
 using Modern.Forms.Layout;
@@ -28,12 +28,15 @@ namespace Modern.Forms
 
         private int tab_index = -1;
         private string text = string.Empty;
-        private byte layout_suspend_count;
+        private int layout_suspend_count;
 
         private SKBitmap? back_buffer;
         private Control? current_mouse_in;
 
-        private bool is_captured;
+        private protected bool is_captured;
+
+        private readonly EventHandler style_changed_handler;
+        private readonly EventHandler style_hover_changed_handler;
 
         // Property store keys for properties.
         private static readonly int s_controlsCollectionProperty = PropertyStore.CreateKey ();
@@ -65,6 +68,9 @@ namespace Modern.Forms
 
             _width = default_size.Width;
             _height = default_size.Height;
+
+            Style.Changed += style_changed_handler = (s, e) => Invalidate ();
+            StyleHover.Changed += style_hover_changed_handler = (s, e) => Invalidate ();
         }
 
         /// <summary>
@@ -161,12 +167,24 @@ namespace Modern.Forms
         /// Gets or sets a value indicating the control is currently getting system mouse events.
         /// </summary>
         public bool Capture {
-            get => is_captured || Controls.GetAllControls (true).Any (c => c.Capture);
+            get {
+                if (is_captured)
+                    return true;
+                var children = Controls.GetAllControls (true);
+                for (var i = 0; i < children.Count; i++) {
+                    if (children[i].is_captured)
+                        return true;
+                }
+                return false;
+            }
             set {
                 is_captured = value;
 
-                if (Parent != null)
-                    Parent.Capture = value;
+                var p = Parent;
+                while (p != null) {
+                    p.is_captured = value;
+                    p = p.Parent;
+                }
             }
         }
 
@@ -403,11 +421,10 @@ namespace Modern.Forms
         /// </summary>
         public virtual Rectangle DisplayRectangle {
             get {
-                // TODO
-                var x = CurrentStyle.Border.Left.GetWidth ();
-                var y = CurrentStyle.Border.Top.GetWidth ();
-                var w = CurrentStyle.Border.Right.GetWidth () + x;
-                var h = CurrentStyle.Border.Bottom.GetWidth () + y;
+                var x = CurrentStyle.Border.Left.GetWidth () + Padding.Left;
+                var y = CurrentStyle.Border.Top.GetWidth () + Padding.Top;
+                var w = CurrentStyle.Border.Right.GetWidth () + Padding.Right + x;
+                var h = CurrentStyle.Border.Bottom.GetWidth () + Padding.Bottom + y;
 
                 return new Rectangle (x, y, _width - w, _height - h);
             }
@@ -440,6 +457,9 @@ namespace Modern.Forms
             set {
                 var old_value = Enabled;
                 SetState (States.Enabled, value);
+
+                if (!value)
+                    SetState (States.IsHovering, false);
 
                 // See if the computed Enabled actually changed
                 if (old_value != value) {
@@ -519,9 +539,12 @@ namespace Modern.Forms
         /// </summary>
         internal SKBitmap GetBackBuffer ()
         {
-            if (back_buffer is null || back_buffer.Width != ScaledSize.Width || back_buffer.Height != ScaledSize.Height) {
+            var width = Math.Max (ScaledSize.Width, 1);
+            var height = Math.Max (ScaledSize.Height, 1);
+
+            if (back_buffer is null || back_buffer.Width != width || back_buffer.Height != height) {
                 FreeBackBuffer ();
-                back_buffer = new SKBitmap (ScaledSize.Width, ScaledSize.Height, SKImageInfo.PlatformColorType, SKAlphaType.Premul);
+                back_buffer = new SKBitmap (width, height, SKImageInfo.PlatformColorType, SKAlphaType.Premul);
                 SetState (States.IsDirty, true);
             }
 
@@ -560,17 +583,15 @@ namespace Modern.Forms
         {
             Control? found = null;
 
-            var controls = Controls.GetAllControls (includeImplicit).ToArray ();
+            var controls = Controls.GetAllControls (includeImplicit);
 
             if (forward) {
-                for (var c = 0; c < controls.Length; c++) {
+                for (var c = 0; c < controls.Count; c++) {
                     if (found == null || found.TabIndex > controls[c].TabIndex)
                         found = controls[c];
                 }
             } else {
-                // Cycle through the controls in reverse z-order looking for the one with the highest
-                // tab index.
-                for (var c = controls.Length - 1; c >= 0; c--) {
+                for (var c = controls.Count - 1; c >= 0; c--) {
                     if (found == null || found.TabIndex < controls[c].TabIndex)
                         found = controls[c];
                 }
@@ -594,7 +615,7 @@ namespace Modern.Forms
                 start = this;
 
             if (forward) {
-                if (start.Controls.GetAllControls (includeImplicit).Any () && (start == this || !IsFocusManagingContainerControl (start))) {
+                if (start.Controls.GetAllControls (includeImplicit).Count > 0 && (start == this || !IsFocusManagingContainerControl (start))) {
                     var found = start.GetFirstChildControlInTabOrder (true, includeImplicit);
 
                     if (found != null)
@@ -608,34 +629,18 @@ namespace Modern.Forms
 
                     var p = start.Parent;
 
-                    // Cycle through the controls in z-order looking for the one with the next highest
-                    // tab index.  Because there can be dups, we have to start with the existing tab index and
-                    // remember to exclude the current control.
-                    var parent_controls = p?.Controls.GetAllControls (includeImplicit).ToArray ();
-                    var parent_control_count = parent_controls?.Length ?? 0;
+                    var parent_controls = p?.Controls.GetAllControls (includeImplicit);
+                    var parent_control_count = parent_controls?.Count ?? 0;
 
                     for (var c = 0; c < parent_control_count; c++) {
-                        // The logic for this is a bit lengthy, so I have broken it into separate
-                        // clauses:
-
-                        // We are not interested in ourself.
                         if (parent_controls![c] != start) {
-
-                            // We are interested in controls with >= tab indexes to ctl.  We must include those
-                            // controls with equal indexes to account for duplicate indexes.
-                            if (parent_controls![c].TabIndex >= target_index) {
-                                // Check to see if this control replaces the "best match" we've already found.
-                                if (found is null || found.TabIndex > parent_controls![c].TabIndex) {
-                                    // Finally, check to make sure that if this tab index is the same as ctl,
-                                    // that we've already encountered ctl in the z-order.  If it isn't the same,
-                                    // than we're more than happy with it.
-                                    if (parent_controls![c].TabIndex != target_index || hit_control)
-                                        found = parent_controls![c];
+                            if (parent_controls[c].TabIndex >= target_index) {
+                                if (found is null || found.TabIndex > parent_controls[c].TabIndex) {
+                                    if (parent_controls[c].TabIndex != target_index || hit_control)
+                                        found = parent_controls[c];
                                 }
                             }
                         } else {
-                            // We track when we have encountered "ctl".  We never want to select ctl again, but
-                            // we want to know when we've seen it in case we find another control with the same tab index.
                             hit_control = true;
                         }
                     }
@@ -654,53 +659,36 @@ namespace Modern.Forms
 
                     var p = start.Parent;
 
-                    // Cycle through the controls in reverse z-order looking for the next lowest tab index.  We must
-                    // start with the same tab index as ctl, because there can be dups.
-                    var parent_controls = p?.Controls.GetAllControls (includeImplicit).ToArray ();
-                    var parent_control_count = parent_controls?.Length ?? 0;
+                    var parent_controls = p?.Controls.GetAllControls (includeImplicit);
+                    var parent_control_count = parent_controls?.Count ?? 0;
 
                     for (var c = parent_control_count - 1; c >= 0; c--) {
-                        // The logic for this is a bit lengthy, so I have broken it into separate
-                        // clauses:
-
-                        // We are not interested in ourself.
                         if (parent_controls![c] != start) {
-                            // We are interested in controls with <= tab indexes to ctl.  We must include those
-                            // controls with equal indexes to account for duplicate indexes.
-                            if (parent_controls![c].TabIndex <= target_index) {
-                                // Check to see if this control replaces the "best match" we've already found.
-                                if (found is null || found.TabIndex < parent_controls![c].TabIndex) {
-                                    // Finally, check to make sure that if this tab index is the same as ctl,
-                                    // that we've already encountered ctl in the z-order.  If it isn't the same,
-                                    // than we're more than happy with it.
-                                    if (parent_controls![c].TabIndex != target_index || hit_control)
-                                        found = parent_controls![c];
+                            if (parent_controls[c].TabIndex <= target_index) {
+                                if (found is null || found.TabIndex < parent_controls[c].TabIndex) {
+                                    if (parent_controls[c].TabIndex != target_index || hit_control)
+                                        found = parent_controls[c];
                                 }
                             }
                         } else {
-                            // We track when we have encountered "ctl".  We never want to select ctl again, but
-                            // we want to know when we've seen it in case we find another control with the same tab index.
                             hit_control = true;
                         }
                     }
 
-                    // If we were unable to find a control we should return the control's parent.  
-                    // However, if that parent is us, return NULL.
                     if (found != null)
                         start = found;
                     else
                         return p == this ? null : p;
                 }
 
-                // We found a control.  Walk into this control to find the proper sub control within it to select.
-                var control_controls = start.Controls.GetAllControls (includeImplicit).ToArray ();
+                var control_controls = start.Controls.GetAllControls (includeImplicit);
 
-                while (control_controls.Length > 0 && (start == this || !IsFocusManagingContainerControl (start))) {
+                while (control_controls.Count > 0 && (start == this || !IsFocusManagingContainerControl (start))) {
                     var found = start.GetFirstChildControlInTabOrder (false, includeImplicit);
 
                     if (found != null) {
                         start = found;
-                        control_controls = start.Controls.GetAllControls (includeImplicit).ToArray ();
+                        control_controls = start.Controls.GetAllControls (includeImplicit);
                     } else {
                         break;
                     }
@@ -925,7 +913,18 @@ namespace Modern.Forms
         /// <summary>
         /// Whether the control needs to be repainted.
         /// </summary>
-        internal bool NeedsPaint => GetState (States.IsDirty) || Controls.GetAllControls ().Any (c => c.NeedsPaint);
+        internal bool NeedsPaint {
+            get {
+                if (GetState (States.IsDirty))
+                    return true;
+                var children = Controls.GetAllControls ();
+                for (var i = 0; i < children.Count; i++) {
+                    if (children[i].NeedsPaint)
+                        return true;
+                }
+                return false;
+            }
+        }
 
         /// <summary>
         /// The full control canvas.
@@ -1115,8 +1114,10 @@ namespace Modern.Forms
         /// <param name="e">A PaintEventArgs that contains the event data.</param>
         protected virtual void OnPaint (PaintEventArgs e)
         {
-            foreach (var control in Controls.GetAllControls ().Where (c => c.Visible).ToArray ()) {
-                if (control.Width <= 0 || control.Height <= 0)
+            var children = Controls.GetAllControls ();
+            for (var i = 0; i < children.Count; i++) {
+                var control = children[i];
+                if (!control.Visible || control.Width <= 0 || control.Height <= 0)
                     continue;
 
                 var info = new SKImageInfo (control.ScaledSize.Width, control.ScaledSize.Height, SKImageInfo.PlatformColorType, SKAlphaType.Premul);
@@ -1194,11 +1195,7 @@ namespace Modern.Forms
         [EditorBrowsable (EditorBrowsableState.Advanced)]
         protected virtual void OnResize (EventArgs e)
         {
-            // TODO?
-            //if ((_controlStyle & ControlStyles.ResizeRedraw) == ControlStyles.ResizeRedraw
-            //    || GetState (States.ExceptionWhilePainting)) {
-            //    Invalidate ();
-            //}
+            Invalidate ();
 
             LayoutTransaction.DoLayout (this, this, PropertyNames.Bounds);
             (Events[s_resizeEvent] as EventHandler)?.Invoke (this, e);
@@ -1551,9 +1548,8 @@ namespace Modern.Forms
         /// </summary>
         internal void RaisePaint (PaintEventArgs e)
         {
-            OnPaint (e);
-
             SetState (States.IsDirty, false);
+            OnPaint (e);
         }
 
         /// <summary>
@@ -1784,6 +1780,8 @@ namespace Modern.Forms
                         OnVisibleChanged (EventArgs.Empty);
                 else
                     OnVisibleChanged (EventArgs.Empty);
+
+                Parent?.Invalidate ();
             }
         }
 
@@ -1907,6 +1905,49 @@ namespace Modern.Forms
             set => SetVisibleCore (value);
         }
 
+        private static readonly int s_propRightToLeft = PropertyStore.CreateKey ();
+
+        /// <summary>
+        /// Gets or sets a value indicating whether control's elements are aligned to support locales using right-to-left fonts.
+        /// </summary>
+        public virtual RightToLeft RightToLeft {
+            get {
+                var rtl = Properties.GetEnum (s_propRightToLeft, RightToLeft.Inherit);
+
+                if (rtl == RightToLeft.Inherit) {
+                    if (Parent is not null)
+                        return Parent.RightToLeft;
+
+                    return RightToLeft.No;
+                }
+
+                return rtl;
+            }
+            set {
+                SourceGenerated.EnumValidator.Validate (value);
+
+                var current = Properties.GetEnum (s_propRightToLeft, RightToLeft.Inherit);
+
+                if (current != value) {
+                    Properties.SetEnum (s_propRightToLeft, value);
+                    OnRightToLeftChanged (EventArgs.Empty);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Raises the RightToLeftChanged event.
+        /// </summary>
+        protected virtual void OnRightToLeftChanged (EventArgs e) => (Events[s_rightToLeftChangedEvent] as EventHandler)?.Invoke (this, e);
+
+        /// <summary>
+        /// Raised when the RightToLeft property value changes.
+        /// </summary>
+        public event EventHandler? RightToLeftChanged {
+            add => Events.AddHandler (s_rightToLeftChangedEvent, value);
+            remove => Events.RemoveHandler (s_rightToLeftChangedEvent, value);
+        }
+
         /// <summary>
         /// Gets or sets the unscaled width of the control.
         /// </summary>
@@ -1916,7 +1957,7 @@ namespace Modern.Forms
         }
 
         #region IDisposable Support
-        private bool disposedValue; // To detect redundant calls
+        private protected bool disposedValue; // To detect redundant calls
 
         /// <summary>
         /// Disposes unmanaged resources used by the control.
@@ -1924,12 +1965,18 @@ namespace Modern.Forms
         protected override void Dispose (bool disposing)
         {
             if (!disposedValue) {
+                SetState (States.Disposing, true);
+
+                Style.Changed -= style_changed_handler;
+                StyleHover.Changed -= style_hover_changed_handler;
+
                 FreeBackBuffer ();
 
                 foreach (var c in Controls.GetAllControls (true))
                     c.Dispose (disposing);
 
                 disposedValue = true;
+                SetState (States.Disposed, true);
             }
 
             base.Dispose (disposing);
