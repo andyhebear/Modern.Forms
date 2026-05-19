@@ -1,4 +1,4 @@
-﻿using System.Drawing;
+using System.Drawing;
 using SkiaSharp;
 
 namespace Modern.Forms
@@ -13,7 +13,6 @@ namespace Modern.Forms
             SetControlBehavior (ControlBehaviors.Selectable, false);
         }
 
-        // We need to override this because the ControlAdapter doesn't need to be scaled
         public override Rectangle ClientRectangle {
             get {
                 var x = CurrentStyle.Border.Left.GetWidth ();
@@ -24,22 +23,30 @@ namespace Modern.Forms
             }
         }
 
+        public override Rectangle DisplayRectangle {
+            get {
+                var rect = base.DisplayRectangle;
+
+                if (ParentForm is Form { TitleBar.Visible: true } f)
+                    rect = new Rectangle (rect.X, rect.Y + f.TitleBar.Height, rect.Width, rect.Height - f.TitleBar.Height);
+
+                return rect;
+            }
+        }
+
         public WindowBase ParentForm { get; }
 
         protected override void OnPaint (PaintEventArgs e)
         {
-            // We have this special version for the Adapter because it is
-            // given the Form's native surface including any managed Form
-            // borders, and it needs to not draw on top of those borders.
-            // That is, this often needs to start drawing at (1, 1) instead of (0, 0)
-            // This could probably eliminated in the future with Canvas.Translate.
             var form_border = ParentForm.CurrentStyle.Border;
 
             var form_x = form_border.Left.GetWidth ();
             var form_y = form_border.Top.GetWidth ();
 
-            foreach (var control in Controls.GetAllControls ().Where (c => c.Visible).ToArray ()) {
-                if (control.Width <= 0 || control.Height <= 0)
+            var children = Controls.GetAllControls ();
+            for (var ci = 0; ci < children.Count; ci++) {
+                var control = children[ci];
+                if (!control.Visible || control.Width <= 0 || control.Height <= 0)
                     continue;
 
                 var info = new SKImageInfo (control.Width, control.Height, SKImageInfo.PlatformColorType, SKAlphaType.Premul);
@@ -47,7 +54,6 @@ namespace Modern.Forms
 
                 if (control.NeedsPaint) {
                     using (var canvas = new SKCanvas (buffer)) {
-                        // start drawing
                         var args = new PaintEventArgs (info, canvas, Scaling);
 
                         control.RaisePaintBackground (args);
@@ -66,6 +72,8 @@ namespace Modern.Forms
             set { }
         }
 
+        internal bool IsVisibleToUser => ParentForm != null;
+
         internal Control? SelectedControl {
             get => selected_control;
             set {
@@ -77,7 +85,6 @@ namespace Modern.Forms
                 if (value is ControlAdapter)
                     return;
 
-                // Note they could be setting this to null
                 selected_control = value;
                 selected_control?.Select ();
             }
